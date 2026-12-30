@@ -2,6 +2,7 @@
 """Publishes joint trajectory to move robot to given pose"""
 
 import rospy
+from control_msgs.msg import JointTrajectoryControllerState
 from trajectory_msgs.msg import JointTrajectory
 from trajectory_msgs.msg import JointTrajectoryPoint
 from std_srvs.srv import Empty
@@ -74,6 +75,12 @@ if __name__ == '__main__':
     rospy.wait_for_service('/gazebo/unpause_physics')
     unpause_gazebo = rospy.ServiceProxy('/gazebo/unpause_physics', Empty)
     resp = unpause_gazebo()
+
+    # Commands sent before the controllers are running are lost, and the arm
+    # falls. Each controller only publishes its state while it is running.
+    for part in ('joint', 'finger'):
+      rospy.wait_for_message('/' + prefix + '/effort_' + part + '_trajectory_controller/state',
+                             JointTrajectoryControllerState)
 
     if (nbJoints==6):
       #home robots

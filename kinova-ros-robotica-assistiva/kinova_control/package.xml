@@ -21,6 +21,7 @@
 
   <run_depend>rqt_gui</run_depend>
   <run_depend>effort_controllers</run_depend>
+  <run_depend>control_msgs</run_depend>
 
 
   <export>
