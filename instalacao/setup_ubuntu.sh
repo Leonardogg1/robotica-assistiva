@@ -66,8 +66,10 @@ sudo -iu $USUARIO bash -c 'source /opt/ros/noetic/setup.bash && cd ~/catkin_ws &
 echo "== 5/5 Compilacao"
 sudo -iu $USUARIO bash -c 'source /opt/ros/noetic/setup.bash && cd ~/catkin_ws &&
     catkin_make -j4 -DCMAKE_BUILD_TYPE=Release'
+# No WSL, 127.0.1.1 (endereco padrao do ROS) nao responde; usar localhost
 for linha in 'source /opt/ros/noetic/setup.bash' 'source ~/catkin_ws/devel/setup.bash' \
-             'export GAZEBO_MODEL_PATH=~/projeto/robotica_assistiva_jm/worlds:$GAZEBO_MODEL_PATH'; do
+             'export GAZEBO_MODEL_PATH=~/projeto/robotica_assistiva_jm/worlds:$GAZEBO_MODEL_PATH' \
+             'export ROS_HOSTNAME=localhost' 'export GAZEBO_IP=127.0.0.1'; do
     grep -qxF "$linha" $CASA/.bashrc || echo "$linha" >> $CASA/.bashrc
 done
 echo "INSTALACAO CONCLUIDA"

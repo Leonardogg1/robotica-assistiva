@@ -15,6 +15,24 @@ usando ROS Noetic, Gazebo e MoveIt.
 powershell -ExecutionPolicy Bypass -File instalacao\instalar.ps1
 ```
 
+## Simulação
+
+Abra três terminais do Ubuntu com `wsl -d Robotica --cd ~` e rode um comando em cada:
+
+```bash
+roslaunch jaco_myo jaco.launch                               # 1. Gazebo
+roslaunch j2n6s300_moveit_config j2n6s300_gazebo_demo.launch # 2. MoveIt, com o Gazebo já aberto
+python3 ~/projeto/kinova-ros-robotica-assistiva/Jaco_myo.py  # 3. Myo, após "You can start planning now!"
+```
+
+O dongle do Myo precisa ser conectado ao Ubuntu pelo PowerShell do Windows:
+
+```powershell
+usbipd list                          # veja o BUSID do dispositivo 2458:0001
+usbipd bind --busid <BUSID>          # só na primeira vez, como administrador
+usbipd attach --wsl --busid <BUSID>  # sempre que reconectar o dongle
+```
+
 ## Testes (sem ROS e sem robô)
 
 ```bash
