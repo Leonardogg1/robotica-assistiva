@@ -1,0 +1,9 @@
+# Compilacao do catkin
+/build/
+/devel/
+/logs/
+# Python
+__pycache__/
+*.pyc
+# Configuracao local do editor
+.vscode/

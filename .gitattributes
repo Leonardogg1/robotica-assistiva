@@ -1,0 +1,2 @@
+# Quebras de linha do Linux: com CRLF os scripts nao rodam no Ubuntu
+* text=auto eol=lf
