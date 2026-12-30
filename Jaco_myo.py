@@ -5,7 +5,7 @@ import os
 import math
 import time
 import moveit_commander
-from geometry_msgs.msg import Pose, Point
+from geometry_msgs.msg import Pose
 import threading
 import numpy as np
 from sensor_msgs.msg import JointState
@@ -14,18 +14,41 @@ from sensor_msgs.msg import JointState
 sys.path.append(os.path.join(os.path.dirname(__file__), 'myo-raw'))
 from myo_raw import MyoRaw, Pose as MyoPose
 
+
+def configurar_joint_states(argv, robot_type):
+    """Devolve (argv, tópico) com o joint_states remapeado para o do robô.
+
+    O MoveIt escuta /joint_states, mas o Gazebo publica em
+    /<robô>/joint_states. No braço real, informe o tópico do driver:
+        python3 Jaco_myo.py joint_states:=/j2n6s300_driver/out/joint_state
+    """
+    for arg in argv:
+        nome, separador, topico = arg.partition(':=')
+        if separador and nome.lstrip('/') == 'joint_states':
+            return list(argv), topico
+    topico = f'/{robot_type}/joint_states'
+    return list(argv) + [f'joint_states:={topico}'], topico
+
+
 class JacoController:
     def __init__(self, robot_type="j2n6s300"):
         # Inicializando o moveit
-        self.contg = 0
         self.conti = 0
-        self.cont_gest = 50  # Limite mais sensível
-        self.cont_imu = 100  # Limite mais sensível
+        self.cont_imu = 100  # Amostras de IMU por alvo (~2 s a 50 Hz)
+        
+        # A leitura do Myo só deixa aqui o pedido mais recente; uma thread
+        # separada executa os movimentos, que bloqueiam por segundos.
+        self.cond = threading.Condition()
+        self.alvo_pendente = None
+        self.gesto_pendente = None
+        self.encerrar = False
+        self.thread_movimento = None
         
         # Corrige os warnings de configuração antes de inicializar
         self.fix_moveit_warnings()
         
-        moveit_commander.roscpp_initialize(sys.argv)
+        argv, self.topico_juntas = configurar_joint_states(sys.argv, robot_type)
+        moveit_commander.roscpp_initialize(argv)
         rospy.init_node('jaco_controller')
         
         # Configurar tempo de espera mais longo para servidores
@@ -38,9 +61,7 @@ class JacoController:
             self.arm = moveit_commander.MoveGroupCommander("arm", wait_for_servers=60.0)
             self.gripper = moveit_commander.MoveGroupCommander("gripper", wait_for_servers=60.0)
         except Exception as e:
-            rospy.logerr(f"Erro ao inicializar MoveIt: {str(e)}")
-            rospy.signal_shutdown("Erro crítico na inicialização")
-            return
+            raise RuntimeError(f"Erro ao inicializar MoveIt: {e}") from e
         
         # Configuração
         self.arm.set_end_effector_link(f"{robot_type}_end_effector")
@@ -50,7 +71,8 @@ class JacoController:
         
         # Estado inicial
         self.initial_position = None
-        self.initial_quat = None
+        self.initial_orientation = None  # Orientação inicial do robô
+        self.initial_quat = None  # Orientação inicial do Myo (w, x, y, z)
         self.ref_angle = 0.0  # Ângulo de referência do cotovelo
         
         # Parâmetros do plano de movimento
@@ -60,6 +82,9 @@ class JacoController:
         
         # Captura posição inicial
         self.capture_initial_position()
+        
+        self.thread_movimento = threading.Thread(target=self.executar_movimentos, daemon=True)
+        self.thread_movimento.start()
         rospy.loginfo("Controlador do Jaco Iniciado")
 
     def fix_moveit_warnings(self):
@@ -75,40 +100,41 @@ class JacoController:
 
     def capture_initial_position(self):
         """Captura a posição inicial com tratamento de erro robusto"""
-        # Esperar pelo estado das juntas antes de capturar a posição
-        rospy.loginfo("Aguardando estado das juntas...")
+        # Sem o estado das juntas o MoveIt devolve uma pose falsa na origem,
+        # então não é seguro continuar.
+        rospy.loginfo(f"Aguardando estado das juntas em {self.topico_juntas}...")
         try:
-            rospy.wait_for_message('/joint_states', JointState, timeout=20)
-        except rospy.ROSException:
-            rospy.logwarn("Tempo excedido aguardando joint_states. Continuando...")
+            rospy.wait_for_message(self.topico_juntas, JointState, timeout=20)
+        except rospy.ROSException as e:
+            raise RuntimeError(f"Nenhum estado das juntas em {self.topico_juntas}") from e
         
-        attempts = 0
-        while attempts < 15 and not rospy.is_shutdown():
+        for tentativa in range(1, 16):
+            if rospy.is_shutdown():
+                break
             try:
-                # Usar get_current_pose() com verificação de timestamp
-                current_pose = self.arm.get_current_pose().pose
-                if current_pose is not None:
-                    self.initial_position = current_pose.position
-                    rospy.loginfo("Posição inicial capturada com sucesso")
-                    rospy.loginfo(f"Posição inicial: X={self.initial_position.x:.2f}, "
-                                  f"Y={self.initial_position.y:.2f}, Z={self.initial_position.z:.2f}")
-                    return
+                pose = self.arm.get_current_pose().pose
+                p = pose.position
+                if (p.x, p.y, p.z) == (0.0, 0.0, 0.0):
+                    raise ValueError("MoveIt ainda sem o estado do robô")
+                self.initial_position = p
+                self.initial_orientation = pose.orientation
+                rospy.loginfo(f"Posição inicial: X={p.x:.2f}, Y={p.y:.2f}, Z={p.z:.2f}")
+                return
             except Exception as e:
-                rospy.logwarn(f"Falha ao capturar posição inicial (tentativa {attempts+1}/15): {str(e)}")
+                rospy.logwarn(f"Falha ao capturar posição inicial (tentativa {tentativa}/15): {str(e)}")
                 rospy.sleep(1)  # Espera mais tempo entre tentativas
-                attempts += 1
         
-        rospy.logerr("Não foi possível capturar a posição inicial após 15 tentativas")
-        rospy.signal_shutdown("Erro crítico na inicialização")
+        raise RuntimeError("Não foi possível capturar a posição inicial")
 
     def calculate_elbow_angle(self, quat):
-        """Calcula o ângulo do cotovelo baseado na orientação do Myo"""
+        """Ângulo (rad) do antebraço com a vertical; quat em (w, x, y, z)"""
         # Extrai componentes do quaternion
         w, x, y, z = quat
         
         # Vetor de direção do antebraço (considerando Myo no antebraço)
         # Vetor padrão apontando para longe do cotovelo (direção da mão)
-        forearm_vector = np.array([-1, 0, -1])
+        # Precisa ser unitário: sem isso o arccos abaixo satura
+        forearm_vector = np.array([-1, 0, -1]) / math.sqrt(2)
         
         # Matriz de rotação do quaternion
         rotation_matrix = np.array([
@@ -128,7 +154,7 @@ class JacoController:
         return angle
     
     def move_in_plane(self, quat):
-        """Move o braço em um plano fixo baseado no ângulo do cotovelo"""
+        """Pede um alvo no plano fixo a partir da orientação do Myo (w, x, y, z)"""
         if self.initial_position is None:
             return
             
@@ -167,6 +193,8 @@ class JacoController:
             
             # Calcula diferença de yaw
             yaw_diff = yaw - init_yaw
+            # Menor diferença, para não saltar ao cruzar +-180 graus
+            yaw_diff = math.atan2(math.sin(yaw_diff), math.cos(yaw_diff))
             
             # Calcula variações de posição
             # Z: baseado na diferença angular do cotovelo
@@ -185,76 +213,107 @@ class JacoController:
             target_pose.position.y = self.initial_position.y  # Mantém Y fixo
             target_pose.position.z = self.initial_position.z + delta_z
             
-            # Mantém orientação fixa (apenas posição muda)
-            target_pose.orientation.x = self.initial_quat[0]
-            target_pose.orientation.y = self.initial_quat[1]
-            target_pose.orientation.z = self.initial_quat[2]
-            target_pose.orientation.w = self.initial_quat[3]
+            # Mantém a orientação inicial do robô (apenas posição muda)
+            target_pose.orientation = self.initial_orientation
             
-            # Executa movimento
-            self.arm.set_pose_target(target_pose)
-            success = self.arm.go(wait=True)
-            
-            if not success:
-                rospy.logwarn("Movimento falhou!")
+            # Substitui qualquer alvo anterior ainda não executado
+            with self.cond:
+                self.alvo_pendente = target_pose
+                self.cond.notify()
                 
         except Exception as e:
             rospy.logerr(f"Erro no movimento: {str(e)}")
 
     def acao_gripper(self, pose):
-        """Controle do gripper baseado em gestos do Myo"""
-        self.contg += 1
-        if self.contg < self.cont_gest:
+        """Pede a ação do gripper; o Myo envia um evento por mudança de gesto"""
+        if pose not in (MyoPose.FIST, MyoPose.FINGERS_SPREAD):
             return
-            
-        self.contg = 0  # Reset do contador
-        
-        try:
-            if pose == MyoPose.FIST:
-                self.gripper.set_named_target("Close")
-                self.gripper.go(wait=True)
-                rospy.loginfo("Gripper FECHADO")
-            elif pose == MyoPose.FINGERS_SPREAD:
-                self.gripper.set_named_target("Open")
-                self.gripper.go(wait=True)
-                rospy.loginfo("Gripper ABERTO")
-                
-        except Exception as e:
-            rospy.logerr(f"Erro no gripper: {str(e)}")
+        with self.cond:
+            self.gesto_pendente = pose
+            self.cond.notify()
 
-if __name__ == '__main__':   
+    def imu_handler(self, quat, acc, gyro):
+        """Recebe o IMU do Myo, que envia o quaternion inteiro em (w, x, y, z)"""
+        self.move_in_plane([q / 16384.0 for q in quat])
+
+    def executar_movimentos(self):
+        """Thread de movimento: executa sempre o pedido mais recente"""
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: self.encerrar or self.gesto_pendente is not None
+                                   or self.alvo_pendente is not None)
+                if self.encerrar:
+                    return
+                gesto, self.gesto_pendente = self.gesto_pendente, None
+                alvo = None
+                if gesto is None:
+                    alvo, self.alvo_pendente = self.alvo_pendente, None
+            
+            try:
+                if gesto is not None:
+                    self.mover_gripper(gesto)
+                else:
+                    self.arm.set_pose_target(alvo)
+                    if not self.arm.go(wait=True):
+                        rospy.logwarn("Movimento falhou!")
+            except Exception as e:
+                rospy.logerr(f"Erro no movimento: {str(e)}")
+
+    def mover_gripper(self, gesto):
+        """Fecha com FIST e abre com FINGERS_SPREAD"""
+        fechar = gesto == MyoPose.FIST
+        self.gripper.set_named_target("Close" if fechar else "Open")
+        if self.gripper.go(wait=True):
+            rospy.loginfo("Gripper FECHADO" if fechar else "Gripper ABERTO")
+        else:
+            rospy.logwarn("Movimento do gripper falhou!")
+
+    def parar(self):
+        """Interrompe o movimento atual e encerra a thread"""
+        with self.cond:
+            self.encerrar = True
+            self.cond.notify()
+        if self.thread_movimento is not None:
+            self.arm.stop()
+            self.gripper.stop()
+            self.thread_movimento.join(timeout=5)
+
+
+def main():
+    jaco = None
+    myo = None
     try:
         # Inicializando o controlador do Jaco
         jaco = JacoController()
         
         # Inicializando o Myo
-        def imu_handler(quat, acc, gyro):
-            # Converte quaternion do Myo (valores inteiros para float)
-            w, x, y, z = [q/16384.0 for q in quat]
-            jaco.move_in_plane([x, y, z, w])
-        
-        def pose_handler(pose):
-            jaco.acao_gripper(pose)
-        
         myo = MyoRaw()
-        myo.add_imu_handler(imu_handler)
-        myo.add_pose_handler(pose_handler)
+        myo.add_imu_handler(jaco.imu_handler)
+        myo.add_pose_handler(jaco.acao_gripper)
         myo.connect()
         
         rospy.loginfo("Conectado ao Myo. Controle ativo.")
         
-        # Mantém o programa rodando
-        rate = rospy.Rate(50)  # 50Hz (mais baixo para reduzir carga)
+        # run() lê um pacote e já espera por ele; uma pausa extra aqui
+        # acumularia atraso, pois chegam ~100 pacotes/s (IMU + EMG)
         while not rospy.is_shutdown():
-            myo.run(0.02)  # Processa pacotes do Myo
-            rate.sleep()
+            myo.run(0.02)
             
-    except rospy.ROSInterruptException:
+    except (rospy.ROSInterruptException, KeyboardInterrupt):
         pass
     except Exception as e:
         rospy.logerr(f"Erro fatal: {str(e)}")
     finally:
-        if 'myo' in locals():
-            myo.disconnect()
-        moveit_commander.roscpp_shutdown()
-        rospy.loginfo("Programa encerrado.")
+        # Para o robô primeiro: desconectar o Myo pode falhar
+        try:
+            if jaco is not None:
+                jaco.parar()
+            if myo is not None:
+                myo.disconnect()
+        finally:
+            moveit_commander.roscpp_shutdown()
+            rospy.loginfo("Programa encerrado.")
+
+
+if __name__ == '__main__':
+    main()
