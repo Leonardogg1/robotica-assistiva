@@ -8,8 +8,12 @@
   <arg unless="$(arg config)" name="command_args" value="" />
   <arg     if="$(arg config)" name="command_args" value="-d $(find j2n6s300_moveit_config)/launch/moveit.rviz" />
   
+  <!-- On WSL the GPU driver does not draw the robot in RViz. On native Linux, set to false to use the GPU -->
+  <arg name="software_rendering" default="true" />
+
   <node name="$(anon rviz)" launch-prefix="$(arg launch_prefix)" pkg="rviz" type="rviz" respawn="false"
 	args="$(arg command_args)" output="screen">
+    <env if="$(arg software_rendering)" name="LIBGL_ALWAYS_SOFTWARE" value="1"/>
     <rosparam command="load" file="$(find j2n6s300_moveit_config)/config/kinematics.yaml"/>
   </node>
 
